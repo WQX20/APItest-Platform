@@ -1,6 +1,6 @@
 # AI 服务端接口测试与诊断平台（最小可跑骨架）
 
-> 仓库：<https://github.com/WQX20/AI-course> 的 **`apitest-platform` 分支**（与核磁项目主分支互不影响）。
+> 仓库：<https://github.com/WQX20/APItest-Platform>（独立的 API 测试平台仓库；被测的核磁项目在 <https://github.com/WQX20/AI-course>）。
 
 面向「自己有权限测试的后端服务」，读取 OpenAPI 契约 → 执行用例 → 输出确定性报告。
 当前骨架的目标很窄：**读契约 + 跑一轮 P0 用例 + 出报告**，验证"契约能驱动测试"这条链路。
