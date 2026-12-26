@@ -1,0 +1,205 @@
+# P0 冒烟用例（针对本地测试实例 http://localhost:3101）
+# 说明：
+#   - {{unique}} 会在每次运行时替换成唯一后缀，避免重复注册冲突。
+#   - auth: student 的用例，运行器会自动注册一个临时学生并登录拿 token。
+#   - 断言只做确定性判断（状态码 + JSON 字段），不涉及任何模型输出。
+cases:
+  - name: HEALTH-01 GET /health 返回 200 且数据库已连接
+    method: GET
+    path: /health
+    expectStatus: 200
+    assertions:
+      - path: status
+        expected: OK
+      - path: database
+        expected: connected
+
+  - name: AUTH-01 无 token 访问 /api/auth/me 返回 401
+    method: GET
+    path: /api/auth/me
+    expectStatus: 401
+    assertions:
+      - path: error
+        expected: 请先登录
+
+  - name: AUTH-02 注册学生账号返回 201
+    method: POST
+    path: /api/auth/register
+    body:
+      username: p0_case_{{unique}}
+      password: P0CasePass!2026
+      name: p0 case student
+    expectStatus: 201
+    assertions:
+      - path: success
+        expected: true
+      - path: user.userType
+        expected: student
+
+  - name: AUTH-03 注册保留用户名 teacher 返回 409
+    method: POST
+    path: /api/auth/register
+    body:
+      username: teacher
+      password: P0CasePass!2026
+    expectStatus: 409
+    assertions:
+      - path: error
+        expected: 该用户名为系统教师账号保留
+
+  - name: AUTH-04 注册 teacher 角色被拒绝返回 403
+    method: POST
+    path: /api/auth/register
+    body:
+      username: p0_t_{{unique}}
+      password: P0CasePass!2026
+      userType: teacher
+    expectStatus: 403
+    assertions:
+      - path: error
+        expected: 公开注册仅允许创建学生账号
+
+  - name: AUTH-05 登录不存在的用户返回 404
+    method: POST
+    path: /api/auth/login
+    body:
+      username: p0_nobody_{{unique}}
+      password: P0CasePass!2026
+    expectStatus: 404
+
+  - name: AUTH-06 登录密码非字符串返回 400
+    method: POST
+    path: /api/auth/login
+    body:
+      username: p0_anyone
+      password: 123456
+    expectStatus: 400
+    assertions:
+      - path: error
+        expected: 请输入用户名和密码
+
+  - name: AUTH-07 带 token 访问 /api/auth/me 返回当前用户
+    method: GET
+    path: /api/auth/me
+    auth: student
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: user.username
+        exists: true
+
+  - name: DATA-01 获取用户数据列表返回 entries
+    method: GET
+    path: /api/user-data
+    auth: student
+    expectStatus: 200
+    assertions:
+      - path: entries
+        exists: true
+
+  - name: CONTENT-01 获取教师已发布内容列表
+    method: GET
+    path: /api/learning/teacher-contents
+    auth: student
+    expectStatus: 200
+    assertions:
+      - path: contents
+        exists: true
+
+  - name: RES-01 章节参数非法返回 400
+    method: GET
+    path: /api/course-resources?chapterId=9
+    auth: student
+    expectStatus: 400
+    assertions:
+      - path: error
+        expected: 请选择有效章节
+
+  - name: PERM-01 学生访问教师接口返回 403
+    method: GET
+    path: /api/teacher/students
+    auth: student
+    expectStatus: 403
+
+  - name: QUIZ-01 专题分页 total=31、totalPages=7、返回 5 条
+    method: GET
+    path: /api/quizzes/database/topic/pulse-water-suppression/questions?page=1&limit=5
+    expectStatus: 200
+    assertions:
+      - path: pagination.total
+        expected: 31
+      - path: pagination.totalPages
+        expected: 7
+      - path: questions.length
+        expected: 5
+
+  - name: QUIZ-02 未知专题返回 404 且 success=false
+    method: GET
+    path: /api/quizzes/database/topic/not-exist-topic/questions
+    expectStatus: 404
+    assertions:
+      - path: success
+        expected: false
+      - path: error
+        expected: 专题不存在
+
+  - name: QUIZ-03 随机抽题 count 被夹取到 100
+    method: GET
+    path: /api/quizzes/database/random?count=200
+    expectStatus: 200
+    assertions:
+      - path: questions.length
+        expected: 100
+
+  - name: KB-01 知识库分类总数固定为 5
+    method: GET
+    path: /api/knowledge
+    expectStatus: 200
+    assertions:
+      - path: totalItems
+        expected: 5
+
+  - name: KB-02 未知分类返回 200 且 items 为空数组
+    method: GET
+    path: /api/knowledge/not-exist-category
+    expectStatus: 200
+    assertions:
+      - path: items.length
+        expected: 0
+
+  - name: AI-01 对话历史格式非法返回 400
+    method: POST
+    path: /api/chat
+    auth: student
+    body:
+      message: hello
+      history: not-an-array
+    expectStatus: 400
+    assertions:
+      - path: error
+        expected: 对话历史格式无效
+
+  # 仅在「测试实例未配置 AI 密钥」时成立（这是推荐的测试环境配置）
+  - name: AI-02 未配置 AI 密钥时对话返回 503
+    method: POST
+    path: /api/chat
+    auth: student
+    body:
+      message: 什么是化学位移？
+    expectStatus: 503
+    assertions:
+      - path: error
+        contains: 尚未配置
+
+  - name: AI-03 谱图类型非法返回 400
+    method: POST
+    path: /api/spectrum/analyze
+    auth: student
+    body:
+      imageUrl: "data:image/png;base64,iVBORw0KGgo="
+      analysisType: NOT_A_TYPE
+    expectStatus: 400
+    assertions:
+      - path: error
+        expected: 谱图类型无效

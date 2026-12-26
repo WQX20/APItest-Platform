@@ -1,0 +1,1643 @@
+openapi: 3.0.3
+info:
+  title: AI 核磁共振波谱教学平台 API（ai-nmr-server）
+  version: 1.0.0
+  description: |
+    本文件描述「AI 核磁共振波谱教学平台」后端（`server/index.js`，Node.js + Express + MySQL）对外暴露的 HTTP 接口契约，
+    供外部接口测试 / 诊断平台作为输入使用，覆盖除 5 个遗留重复接口外的全部 39 个端点。
+    契约与代码保持同步；如实现变更，请同步更新本文件。
+
+    ## 1. 通用约定
+    - 请求与响应统一为 JSON；文件上传使用 `multipart/form-data`；文件下载返回二进制附件（`Content-Disposition: attachment`）。
+    - 成功响应形如 `{"success": true, ...}`；失败响应形如 `{"error": "<文案>"}`。
+    - 5xx 默认被服务端错误处理中间件掩盖为 `服务器内部错误，请检查服务端日志`（仅 `expose=true` 的错误透传原文）。
+    - **断言提示**：由 `body-parser` / `multer` 抛出的 400 / 413（JSON 解析失败、multipart 字段或文件超限）文案为英文；
+      业务校验错误为中文。因此断言应以 **状态码 + 响应结构** 为准，不要硬匹配错误文案。
+
+    ## 2. 认证与角色
+    - 除 `GET /health`、`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/knowledge*`、`/api/quizzes/**` 外，
+      均需 `Authorization: Bearer <token>`。
+    - token 由 `POST /api/auth/login` 签发，详见 `components.securitySchemes.bearerAuth`，有效期 7 天。
+    - 角色：`student` 可公开注册并自动绑定唯一教师；`teacher` 仅存在用户名固定为 `teacher` 的唯一账号
+      （由 `npm run teacher:init` 初始化，密码至少 12 位）。教师接口仅该账号可用，其他角色返回 403。
+
+    ## 3. 确定性与测试注意
+    - `x-test-tier` 表示建议的测试优先级：`P0` 只读/无鉴权，`P1` 会写数据或文件，`P2` 调用大模型且输出非确定性。
+    - 3 个 `P2` 接口（`/api/chat`、`/api/spectrum/analyze`、`/api/companion/ask`）受每用户 10 次/分钟限流（内存计数，重启清零）。
+      测试实例建议**不配置 AI 密钥**，让其走确定性的 503 分支：零成本、无外部依赖。
+    - `x-test-mutating: true` 的接口会写数据库或写磁盘文件（上传目录），套件执行后需要清理，或使用独立测试库。
+    - 测验会话（`/api/quizzes/session/*`）保存在**进程内存**中，服务重启后失效，TTL 12 小时；不要跨进程复用 `sessionId`。
+    - 随机抽题接口使用 `ORDER BY RAND()`，断言应基于数量 / 集合而非顺序。
+
+    ## 4. 不在本契约覆盖范围的遗留接口
+    实现中存在但为重复的旧版本实现，建议不要纳入回归：`GET /api/quizzes/topics-old`、
+    `GET /api/quizzes/topics-markdown`、`GET /api/quizzes/random-markdown`、
+    `POST /api/quizzes/session/create-markdown`、`POST /api/quizzes/session/create-new`。
+
+    ## 5. 测试环境隔离
+    测试实例的启动方式、独立数据库 `nmr_platform_test` 与清理 SQL 见仓库 `README.md`
+    「作为被测服务运行（接口测试平台）」一节，以及 `server/.env.test.example`。
+servers:
+  - url: http://localhost:3001
+    description: 默认开发实例（server/.env 中的 PORT）
+  - url: http://localhost:3101
+    description: 建议的测试实例端口（server/.env.test.example）
+tags:
+  - name: 健康检查
+  - name: 认证
+  - name: 用户数据
+  - name: 教学内容
+  - name: 课程资源
+  - name: 作业
+  - name: AI 能力
+  - name: 知识库
+  - name: 练习中心
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      tags: [健康检查]
+      summary: 健康检查（无需鉴权）
+      description: 执行 MySQL SELECT 1。响应体不含 success 字段。数据库不可用时返回 503，可用于套件前置探活。
+      security: []
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 数据库连接正常
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, database, timestamp]
+                properties:
+                  status: {type: string, enum: [OK]}
+                  database: {type: string, enum: [connected]}
+                  timestamp: {type: string, format: date-time}
+        '503':
+          description: 数据库不可用
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, database]
+                properties:
+                  status: {type: string, enum: [ERROR]}
+                  database: {type: string, enum: [disconnected]}
+  /api/auth/register:
+    post:
+      tags: [认证]
+      summary: 注册（仅学生账号）
+      description: |
+        公开注册只允许 userType=student，并自动关联唯一教师账号。成功返回 201 且不返回 token，需再调用登录接口。
+        用户名 teacher 为系统保留，不能注册。
+      security: []
+      x-test-tier: P0
+      x-test-mutating: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: {type: string, minLength: 3, maxLength: 64}
+                password: {type: string, minLength: 6, maxLength: 200}
+                name: {type: string, description: 缺省等于 username}
+                email: {type: string, nullable: true}
+                phone: {type: string, nullable: true}
+                userType: {type: string, enum: [student], default: student}
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      user: {$ref: '#/components/schemas/User'}
+        '400':
+          description: 用户名长度必须为 3 到 64 个字符 / 密码长度必须为 6 到 200 个字符
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '403':
+          description: 公开注册仅允许创建学生账号（请求了 teacher 或 researcher）
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '409':
+          description: 该用户名为系统教师账号保留 / 用户名或邮箱已被使用，请检查注册信息
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '503':
+          description: 唯一教师账号尚未初始化，请联系管理员
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/auth/login:
+    post:
+      tags: [认证]
+      summary: 登录并签发 token
+      description: |
+        登录成功返回 user 与 token。token 为自实现的 HMAC-SHA256 签名串（详见 securitySchemes），有效期 7 天。
+        非唯一教师账号的 teacher 会被 403 拒绝。
+      security: []
+      x-test-tier: P0
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: {type: string}
+                password: {type: string}
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    required: [user, token]
+                    properties:
+                      user: {$ref: '#/components/schemas/User'}
+                      token: {type: string, description: 自实现 HMAC 签名串，原样放入 Authorization 头}
+        '400':
+          description: 请输入用户名和密码（username 或 password 不是字符串）
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          description: 密码错误，请重新输入
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '403':
+          description: 当前平台仅启用唯一课程教师账号
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '404':
+          description: 用户名不存在，请检查用户名或先注册
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/auth/me:
+    get:
+      tags: [认证]
+      summary: 获取当前登录用户
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 当前登录用户
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      user: {$ref: '#/components/schemas/User'}
+        '401':
+          description: 请先登录（缺 token）/ 登录已失效，请重新登录（签名无效或过期）/ 账号不存在或已删除，请重新登录
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /api/auth/profile:
+    put:
+      tags: [认证]
+      summary: 修改个人资料（姓名 / 邮箱 / 手机号）
+      description: |
+        仅更新 name、email、phone。已知行为：users.email 存在唯一键，提交被占用的 email 会触发未转换的数据库错误，
+        当前返回 500（被掩盖为通用文案）而不是 409，设计用例时请避免占用真实邮箱。
+      x-test-tier: P1
+      x-test-mutating: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: {type: string, minLength: 2, maxLength: 100}
+                email: {type: string, nullable: true}
+                phone: {type: string, nullable: true}
+      responses:
+        '200':
+          description: 更新成功，返回最新用户信息
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      user: {$ref: '#/components/schemas/User'}
+        '400':
+          description: 姓名长度必须为 2 到 100 个字符
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 用户不存在
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /api/auth/password:
+    put:
+      tags: [认证]
+      summary: 修改密码
+      x-test-tier: P1
+      x-test-mutating: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword: {type: string}
+                newPassword: {type: string, minLength: 6, maxLength: 200}
+      responses:
+        '200':
+          description: 修改成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SuccessEnvelope'}
+        '400':
+          description: 新密码长度必须为 6 到 200 个字符
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          description: 未登录，或 当前密码错误
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '404':
+          description: 用户不存在
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/user-data:
+    get:
+      tags: [用户数据]
+      summary: 获取当前用户全部学习数据键值
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 键值列表（无数据时为空数组）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      entries:
+                        type: array
+                        items: {$ref: '#/components/schemas/UserDataEntry'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/user-data/{key}:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema: {type: string, minLength: 1, maxLength: 191}
+        description: 数据键。teacherContents 为教师发布内容专用键，仅唯一教师可写 / 删
+    put:
+      tags: [用户数据]
+      summary: 保存（upsert）某键的用户数据
+      description: |
+        请求体必须形如 {"value": <任意合法 JSON 值>}，缺少 value 时返回 400。
+        key=teacherContents 时仅唯一教师账号可写，其它角色 403。
+      x-test-tier: P1
+      x-test-mutating: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value]
+              properties:
+                value: {description: 任意合法 JSON 值}
+      responses:
+        '200':
+          description: 保存成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SuccessEnvelope'}
+        '400':
+          description: 数据键必须为 1 到 191 个字符 / 数据必须是有效的 JSON 值
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容（仅当 key=teacherContents）
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '500':
+          $ref: '#/components/responses/ServerError'
+    delete:
+      tags: [用户数据]
+      summary: 删除某键的用户数据
+      description: 幂等，键不存在也返回成功。key=teacherContents 时同样仅唯一教师可删。
+      x-test-tier: P1
+      x-test-mutating: true
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SuccessEnvelope'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容（仅当 key=teacherContents）
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/learning/teacher-contents:
+    get:
+      tags: [教学内容]
+      summary: 获取教师已发布的教学内容列表
+      description: |
+        读取唯一教师账号 user_data.teacherContents 中 status=published 且 publishedAt 合法的条目。
+        若存储内容不是数组或字段不完整，接口整体返回 500。
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 已发布内容列表（无内容时为空数组）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      contents:
+                        type: array
+                        items: {$ref: '#/components/schemas/PublishedContent'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/ServerError'
+  /api/teacher/course-resources:
+    get:
+      tags: [课程资源]
+      summary: 教师查看自己发布的课程资源
+      parameters:
+        - name: chapterId
+          in: query
+          required: false
+          schema: {type: string, enum: ['1', '2', '3', '4']}
+          description: 不传则返回全部章节
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 资源列表（无资源时为空数组）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      resources:
+                        type: array
+                        items: {$ref: '#/components/schemas/CourseResource'}
+        '400':
+          description: 请选择有效章节（chapterId 非 1 / 2 / 3 / 4）
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+    post:
+      tags: [课程资源]
+      summary: 教师上传并发布课程资源（multipart/form-data）
+      description: |
+        表单字段：file（必填）、chapterId、title、resourceType、sourceUrl（可选）、license（可选）。
+        resourceType 必填，且必须与文件扩展名对应的类型一致（document 对应 .doc/.docx/.pdf，video 对应 .mp4/.mov/.webm），
+        否则 400。服务端会校验扩展名、MIME 类型和文件头签名，并把文件写入 COURSE_RESOURCE_UPLOAD_DIR。
+        单个文档上限 25 MB，单个视频上限 200 MB；multipart 字段数上限 5、单个字段 2048 字节。
+      x-test-tier: P1
+      x-test-mutating: true
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, chapterId, title, resourceType]
+              properties:
+                file: {type: string, format: binary}
+                chapterId: {type: string, enum: ['1', '2', '3', '4']}
+                title: {type: string, minLength: 1, maxLength: 255}
+                resourceType: {type: string, enum: [document, video]}
+                sourceUrl: {type: string, maxLength: 1000}
+                license: {type: string, maxLength: 100}
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      resource: {$ref: '#/components/schemas/CourseResource'}
+        '400':
+          description: 请选择要上传的文档或视频文件 / 请选择有效章节 / 资源名称必须为 1 到 255 个字符 / 仅支持 Word、PDF、MP4、MOV 和 WebM 文件 / 文件类型与扩展名不匹配 / 文件内容与所选类型不匹配 / 所选目录类型与文件类型不匹配
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '413':
+          description: 单个文件不能超过 25 MB / 单个文件不能超过 200 MB
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/teacher/course-resources/{id}:
+    delete:
+      tags: [课程资源]
+      summary: 教师删除自己发布的课程资源（同时删除磁盘文件）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      x-test-tier: P1
+      x-test-mutating: true
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SuccessEnvelope'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '404':
+          description: 资源不存在
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/course-resources:
+    get:
+      tags: [课程资源]
+      summary: 学生查看自己教师在某章节发布的资源
+      parameters:
+        - name: chapterId
+          in: query
+          required: true
+          schema: {type: string, enum: ['1', '2', '3', '4']}
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 资源列表（无资源时为空数组）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      resources:
+                        type: array
+                        items: {$ref: '#/components/schemas/CourseResource'}
+        '400':
+          description: 请选择有效章节（chapterId 缺失或不在 1 到 4）
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/course-resources/{id}/download:
+    get:
+      tags: [课程资源]
+      summary: 下载课程资源文件（二进制附件）
+      description: '仅绑定该教师的学生或唯一教师可下载。响应为文件流，带 X-Content-Type-Options: nosniff 与 Content-Disposition 附件头。'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      x-test-tier: P1
+      responses:
+        '200':
+          description: 文件流
+          headers:
+            Content-Disposition:
+              schema: {type: string}
+              description: attachment; filename="..."
+            X-Content-Type-Options:
+              schema: {type: string, enum: [nosniff]}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 资源不存在或无权下载 / 资源文件不存在，请联系教师重新上传
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/teacher/students:
+    get:
+      tags: [作业]
+      summary: 教师查看已绑定到自己的学生列表与统计
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 学生列表（无学生时为空数组）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      students:
+                        type: array
+                        items: {$ref: '#/components/schemas/TeacherStudent'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/teacher/assignments:
+    get:
+      tags: [作业]
+      summary: 教师查看自己创建的全部作业（含草稿）与提交统计
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 作业列表（无作业时为空数组）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      assignments:
+                        type: array
+                        items: {$ref: '#/components/schemas/Assignment'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+    post:
+      tags: [作业]
+      summary: 教师创建章节作业（可 JSON，也可 multipart 带 Word 附件）
+      description: |
+        字段：chapterId、title、maxScore 必填；instructions 与 file 至少提供一个。
+        附件只支持 .doc / .docx（25 MB 上限），会写入 ASSIGNMENT_SUBMISSION_UPLOAD_DIR。
+        新作业默认状态 draft，学生端只可见 published / closed 且已发布渠道的作业。
+      x-test-tier: P1
+      x-test-mutating: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AssignmentCreateInput'}
+          multipart/form-data:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/AssignmentCreateInput'
+                - type: object
+                  properties:
+                    file: {type: string, format: binary, description: 作业说明附件，仅 .doc / .docx}
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      assignment: {$ref: '#/components/schemas/Assignment'}
+        '400':
+          description: 请选择有效章节 / 作业名称必须为 1 到 255 个字符 / 作业要求不能超过 20000 个字符 / 请填写作业要求或上传 Word 文档 / 满分必须在 1 到 99999.99 之间 / 作业状态无效 / 截止时间无效 / 作业说明附件仅支持 Word 文档（.doc、.docx）
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '413':
+          description: 附件超过大小限制
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/teacher/assignments/{id}:
+    patch:
+      tags: [作业]
+      summary: 教师修改作业状态（草稿 / 发布 / 截止）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      x-test-tier: P1
+      x-test-mutating: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: {type: string, enum: [draft, published, closed]}
+      responses:
+        '200':
+          description: 修改成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SuccessEnvelope'}
+        '400':
+          description: 作业状态无效
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '404':
+          description: 作业不存在
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/teacher/assignments/{id}/submissions:
+    get:
+      tags: [作业]
+      summary: 教师查看某作业的全部提交
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 提交列表（无提交时为空数组）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      submissions:
+                        type: array
+                        items: {$ref: '#/components/schemas/Submission'}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '404':
+          description: 作业不存在
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/teacher/assignments/{id}/submissions/{submissionId}:
+    patch:
+      tags: [作业]
+      summary: 教师批改某份提交（打分 + 评语）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+        - name: submissionId
+          in: path
+          required: true
+          schema: {type: string}
+      x-test-tier: P1
+      x-test-mutating: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [score]
+              properties:
+                score: {type: number, minimum: 0, description: 不得超过该作业的 maxScore}
+                feedback: {type: string, maxLength: 20000}
+      responses:
+        '200':
+          description: 批改成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SuccessEnvelope'}
+        '400':
+          description: 评分必须为非负数 / 评语不能超过 20000 个字符 / 评分不能超过作业满分
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅唯一课程教师账号可以管理教师发布内容
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '404':
+          description: 作业提交不存在
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/assignments:
+    get:
+      tags: [作业]
+      summary: 学生查看某章节的已发布 / 已截止作业及自己的提交
+      description: 仅学生账号可调用；教师调用会返回 403（文案沿用 仅学生账号可以提交作业）。
+      parameters:
+        - name: chapterId
+          in: query
+          required: true
+          schema: {type: string, enum: ['1', '2', '3', '4']}
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 作业列表，每项含自己的 submission（未提交为 null）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      assignments:
+                        type: array
+                        items:
+                          allOf:
+                            - $ref: '#/components/schemas/Assignment'
+                            - type: object
+                              properties:
+                                submission:
+                                  allOf:
+                                    - $ref: '#/components/schemas/Submission'
+                                  nullable: true
+        '400':
+          description: 请选择有效章节
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅学生账号可以提交作业
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/assignments/{id}/submissions:
+    post:
+      tags: [作业]
+      summary: 学生提交作业（可 JSON，也可 multipart 带附件）
+      description: |
+        字段：content 与 file 至少提供一个；content 上限 20000 字符；附件只支持 .doc / .docx / .pdf（25 MB 上限）。
+        每名学生对每项作业只能提交一次；作业必须为 published 状态；若设置了 dueAt 且已过期则返回 409 作业已截止，无法提交（dueAt 为空表示不截止）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      x-test-tier: P1
+      x-test-mutating: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                content: {type: string, maxLength: 20000}
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                content: {type: string, maxLength: 20000}
+                file: {type: string, format: binary, description: 作业附件，仅 .doc / .docx / .pdf}
+      responses:
+        '201':
+          description: 提交成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      submission:
+                        type: object
+                        properties:
+                          id: {type: integer, format: int64}
+                          submittedAt: {type: string, format: date-time}
+        '400':
+          description: 请填写作业内容或上传作业文件 / 作业内容不能超过 20000 个字符 / 作业附件仅支持 Word 或 PDF 文件
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: 仅学生账号可以提交作业
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '404':
+          description: 作业不存在或尚未发布
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '409':
+          description: 作业已截止，无法提交 / 该作业已提交，不能重复提交
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '413':
+          description: 附件超过大小限制
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/assignments/{id}/file:
+    get:
+      tags: [作业]
+      summary: 下载作业说明附件（教师上传的 Word 文档）
+      description: 仅教师本人或绑定该教师的学生可下载（学生仅在作业为 published / closed 时可见）。
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      x-test-tier: P1
+      responses:
+        '200':
+          description: 文件流
+          headers:
+            Content-Disposition: {schema: {type: string}, description: attachment; filename="..."}
+            X-Content-Type-Options: {schema: {type: string, enum: [nosniff]}}
+          content:
+            application/octet-stream: {schema: {type: string, format: binary}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 作业文档不存在或无权下载 / 作业文档不存在，请联系教师
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/assignments/{id}/submissions/{submissionId}/file:
+    get:
+      tags: [作业]
+      summary: 下载学生提交的作业附件（仅提交人本人或唯一教师）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+        - name: submissionId
+          in: path
+          required: true
+          schema: {type: string}
+      x-test-tier: P1
+      responses:
+        '200':
+          description: 文件流
+          headers:
+            Content-Disposition: {schema: {type: string}, description: attachment; filename="..."}
+            X-Content-Type-Options: {schema: {type: string, enum: [nosniff]}}
+          content:
+            application/octet-stream: {schema: {type: string, format: binary}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: 作业附件不存在或无权下载 / 作业附件不存在，请联系教师
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/chat:
+    post:
+      tags: [AI 能力]
+      summary: 核磁共振问答（调用大模型）
+      description: |
+        先按关键词匹配内置知识库，再调用大模型作答；history 只保留最后 12 条；带 imageUrl 时改走 Qwen-VL 视觉模型。
+        输出为**非确定性**，且受每用户 AI_REQUESTS_PER_MINUTE（默认 10 次 / 分钟，内存计数）限流。
+        默认问答供应商为 siliconflow（缺省模型 deepseek-ai/DeepSeek-V3.1-Terminus），可用 AI_PROVIDER=dashscope 切换。
+        测试实例建议不配置密钥，只断言 401 / 400 / 429 / 503 这些确定性分支。
+      x-test-tier: P2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message: {type: string, minLength: 1, maxLength: 2000}
+                history:
+                  type: array
+                  maxItems: 12
+                  description: 超过 12 条时只取最后 12 条；元素可为 {role, content} 或 {type, content}
+                  items:
+                    type: object
+                    properties:
+                      role: {type: string, enum: [user, assistant]}
+                      type: {type: string, enum: [user, ai]}
+                      content: {type: string, maxLength: 2000}
+                imageUrl: {type: string, nullable: true, description: 图片 data URL，须匹配 ^data:image/(png|jpeg|webp|gif);base64,...，长度上限 7 MiB}
+      responses:
+        '200':
+          description: 模型回答
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      response: {type: string, description: 模型正文}
+                      reasoning: {type: string, description: 思考过程，无则为空串}
+                      hasReasoning: {type: boolean}
+                      modelUsed: {type: string, example: siliconflow/deepseek-ai/DeepSeek-V3.1-Terminus}
+                      relevantKnowledge:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            category: {type: string}
+                            content: {type: string}
+        '400':
+          description: 问题不能为空 / 问题不能超过 2000 个字符 / 对话历史格式无效 / 图片无效或超过大小限制
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          description: AI模型暂时不可用，请稍后重试 / AI模型未能生成有效回答，请稍后重试
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '503':
+          description: AI模型尚未配置，请在服务端设置 SILICONFLOW_API_KEY 或 DASHSCOPE_API_KEY / AI_PROVIDER 仅支持 siliconflow 或 dashscope
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/spectrum/analyze:
+    post:
+      tags: [AI 能力]
+      summary: 谱图分析（Qwen-VL 视觉模型）
+      description: |
+        固定使用 dashscope 的 qwen3-vl-plus，需要服务端配置 DASHSCOPE_API_KEY。
+        输出为**非确定性**；受每用户 AI 限流约束；单次调用可能接近 30 秒超时上限，测试平台读取超时应大于 30 秒。
+      x-test-tier: P2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [imageUrl]
+              properties:
+                imageUrl: {type: string, description: 图片 data URL，须匹配 ^data:image/(png|jpeg|webp|gif);base64,...，长度上限 14 MiB}
+                analysisType: {type: string, enum: [1H NMR, 13C NMR, 2D NMR, COSY, HSQC, HMBC], default: 1H NMR}
+                userQuestion: {type: string, maxLength: 1000}
+      responses:
+        '200':
+          description: 谱图分析结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      analysis: {type: string}
+                      reasoning: {type: string}
+                      hasReasoning: {type: boolean}
+                      modelUsed: {type: string, enum: [Qwen-VL-Plus]}
+                      timestamp: {type: string, format: date-time}
+        '400':
+          description: 图片无效或超过大小限制，请上传 PNG、JPG、WebP 或 GIF 图片 / 谱图类型无效 / 补充问题不能超过 1000 个字符
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          description: AI分析失败（模型返回空内容时抛出未标记 expose 的错误，被掩盖为通用文案）
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '502':
+          description: 视觉模型暂时不可用，请稍后重试
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '503':
+          description: 视觉模型尚未配置，请在服务端设置 DASHSCOPE_API_KEY
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/companion/ask:
+    post:
+      tags: [AI 能力]
+      summary: AI 学伴（固定 qwen-plus-latest，引导学生自己作答）
+      description: 需要服务端配置 DASHSCOPE_API_KEY；输出为**非确定性**；同样受每用户 AI 限流约束。
+      x-test-tier: P2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question, userMessage]
+              properties:
+                question: {type: string, minLength: 1, maxLength: 3000}
+                userMessage: {type: string, minLength: 1, maxLength: 2000}
+                analysis: {type: string, maxLength: 3000}
+                options:
+                  type: array
+                  maxItems: 20
+                  description: '元素可为字符串（不超过 300 字符），或 {value: 不超过 50 字符, label: 不超过 300 字符}'
+                  items:
+                    oneOf:
+                      - {type: string, maxLength: 300}
+                      - type: object
+                        properties:
+                          value: {type: string, maxLength: 50}
+                          label: {type: string, maxLength: 300}
+                history:
+                  type: array
+                  maxItems: 12
+                  items: {type: object}
+      responses:
+        '200':
+          description: 学伴回答
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      response: {type: string}
+        '400':
+          description: question 和 userMessage 为必填 / 题目、问题或解析内容超过长度限制 / 选项格式无效 / 对话历史格式无效
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          description: AI模型暂时不可用，请稍后重试 / AI模型未能生成有效回答，请稍后重试
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+        '503':
+          description: AI模型尚未配置，请在服务端设置 DASHSCOPE_API_KEY
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/knowledge:
+    get:
+      tags: [知识库]
+      summary: 获取知识库分类与条目总数（无需鉴权）
+      security: []
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 分类列表（内置 5 条固定知识，总数固定为 5）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      categories:
+                        type: array
+                        items: {type: string, enum: [基础原理, 化学位移, J偶合, 二维谱技术, 谱图解析]}
+                      totalItems: {type: integer, example: 5}
+  /api/knowledge/{category}:
+    get:
+      tags: [知识库]
+      summary: 按分类获取知识条目（无需鉴权）
+      description: 分类匹配大小写不敏感。未知分类不会返回 404，而是返回 200 且 items 为空数组（正确性断言点）。
+      security: []
+      parameters:
+        - name: category
+          in: path
+          required: true
+          schema: {type: string, example: 化学位移}
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 该分类下的条目；未知分类时 items 为空数组
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      category: {type: string}
+                      items:
+                        type: array
+                        items: {$ref: '#/components/schemas/KnowledgeItem'}
+  /api/quizzes/database/topics:
+    get:
+      tags: [练习中心]
+      summary: 获取题库专题列表（无需鉴权）
+      description: 数据来自 MySQL（由 npm run db:init 从 server/data/quiz-database-v3.json 导入），当前固定 6 个专题、共 206 道题。
+      security: []
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 专题列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      topics:
+                        type: array
+                        items: {$ref: '#/components/schemas/QuizTopic'}
+  /api/quizzes/database/topic/{topicId}/questions:
+    get:
+      tags: [练习中心]
+      summary: 分页获取某专题题目（无需鉴权）
+      description: |
+        稳定固件：pulse-water-suppression / 13c-decoupling / 2d-nmr / single-pulse-1h / relaxation-time 各 31 题，
+        nmr-course-basic 51 题。404 响应体额外包含 success:false。
+      security: []
+      parameters:
+        - name: topicId
+          in: path
+          required: true
+          schema: {type: string, example: pulse-water-suppression}
+        - name: page
+          in: query
+          schema: {type: integer, minimum: 1, default: 1}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+        - name: type
+          in: query
+          schema: {type: string, enum: [single, judge, fill, essay]}
+        - name: difficulty
+          in: query
+          schema: {type: string, enum: [basic, intermediate, advanced]}
+        - name: subtopicId
+          in: query
+          schema: {type: string}
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 题目分页结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      topicId: {type: string}
+                      questions:
+                        type: array
+                        items: {$ref: '#/components/schemas/QuizQuestion'}
+                      pagination: {$ref: '#/components/schemas/QuizPagination'}
+        '404':
+          description: 专题不存在（响应体含 success:false）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+              example: {success: false, error: 专题不存在}
+  /api/quizzes/database/random:
+    get:
+      tags: [练习中心]
+      summary: 随机抽题（无需鉴权）
+      description: count 会被夹取到 1 到 100；使用 ORDER BY RAND()，断言应基于数量与集合而非顺序。404 响应体额外包含 success:false。
+      security: []
+      parameters:
+        - name: count
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 10}
+        - name: topicId
+          in: query
+          schema: {type: string}
+        - name: type
+          in: query
+          schema: {type: string, enum: [single, judge, fill, essay]}
+        - name: difficulty
+          in: query
+          schema: {type: string, enum: [basic, intermediate, advanced]}
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 随机题目
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      topic:
+                        type: object
+                        nullable: true
+                        properties:
+                          id: {type: string}
+                          title: {type: string}
+                      questions:
+                        type: array
+                        items: {$ref: '#/components/schemas/QuizQuestion'}
+        '404':
+          description: 专题不存在（响应体含 success:false）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+              example: {success: false, error: 专题不存在}
+  /api/quizzes/topics:
+    get:
+      tags: [练习中心]
+      summary: 获取专题摘要列表（无需鉴权）
+      security: []
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 专题摘要列表
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      topics:
+                        type: array
+                        items: {$ref: '#/components/schemas/QuizTopicSummary'}
+  /api/quizzes/topic/{topicId}:
+    get:
+      tags: [练习中心]
+      summary: 按专题随机抽题（无需鉴权）
+      description: 404 响应体额外包含 success:false。
+      security: []
+      parameters:
+        - name: topicId
+          in: path
+          required: true
+          schema: {type: string}
+        - name: count
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 10}
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 抽题结果，topic 为专题标题字符串
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      topic: {type: string}
+                      topicId: {type: string}
+                      questions:
+                        type: array
+                        items: {$ref: '#/components/schemas/QuizQuestion'}
+        '404':
+          description: 专题不存在（响应体含 success:false）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+              example: {success: false, error: 专题不存在}
+  /api/quizzes/random:
+    get:
+      tags: [练习中心]
+      summary: 按专题 ID 或标题随机抽题（无需鉴权）
+      description: topic 可传专题 id 或中文标题；不传则从全部题目抽取。404 响应体额外包含 success:false。
+      security: []
+      parameters:
+        - name: topic
+          in: query
+          schema: {type: string}
+        - name: count
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 5}
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 抽题结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      topic: {type: string}
+                      total: {type: integer}
+                      questions:
+                        type: array
+                        items: {$ref: '#/components/schemas/QuizQuestion'}
+        '404':
+          description: 专题不存在（响应体含 success:false）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+              example: {success: false, error: 专题不存在}
+  /api/quizzes/session/create:
+    post:
+      tags: [练习中心]
+      summary: 创建一次测验会话（无需鉴权）
+      description: |
+        topic 可传专题 id 或标题，缺省取第一个专题；timeLimit 单位为分钟（返回时换算为秒）。
+        会话保存在进程内存（Map）中，服务重启即失效，TTL 12 小时；不要把 sessionId 跨进程复用。
+      security: []
+      x-test-tier: P0
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                topic: {type: string, description: 专题 id 或标题，缺省取第一个专题}
+                count: {type: integer, minimum: 1, maximum: 100, default: 5}
+                timeLimit: {type: integer, description: 分钟，缺省 30}
+      responses:
+        '200':
+          description: 会话已创建
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      sessionId: {type: string, format: uuid}
+                      timeLimit: {type: integer, description: 秒}
+                      total: {type: integer}
+                      topic: {type: string, description: 专题标题}
+        '400':
+          description: 题库为空 / 该专题未解析到有效题目，请检查题库格式
+          content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}
+  /api/quizzes/session/{id}:
+    get:
+      tags: [练习中心]
+      summary: 获取测验会话题目与剩余时间（无需鉴权）
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      x-test-tier: P0
+      responses:
+        '200':
+          description: 会话内容
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      sessionId: {type: string}
+                      remainSeconds: {type: integer, minimum: 0}
+                      questions:
+                        type: array
+                        items: {$ref: '#/components/schemas/QuizQuestion'}
+        '404':
+          description: 会话不存在（响应体含 success:false）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+              example: {success: false, error: 会话不存在}
+  /api/quizzes/session/{id}/submit:
+    post:
+      tags: [练习中心]
+      summary: 提交测验会话（无需鉴权，仅记录不作判分）
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      x-test-tier: P0
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                answers: {type: object, additionalProperties: true}
+                meta: {type: object, additionalProperties: true}
+      responses:
+        '200':
+          description: 提交成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessEnvelope'
+                  - type: object
+                    properties:
+                      submittedAt: {type: integer, format: int64, description: 服务端写入的毫秒时间戳}
+        '404':
+          description: 会话不存在（响应体含 success:false）
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+              example: {success: false, error: 会话不存在}
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >
+        本服务使用自实现的 HMAC-SHA256 签名 token，格式为 base64url(payload).base64url(signature)，
+        payload 为 {"sub":<userId>,"iat":<秒>,"exp":<秒>}，有效期 7 天。
+        它**不是标准 JWT**（没有 header / alg 段）：请把它当作不透明字符串放进 Authorization 头，
+        不要解析 header，也不要在测试中自行签发（签名密钥来自服务端环境变量 AUTH_TOKEN_SECRET）。
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: 业务错误文案。业务校验为中文；body-parser / multer 抛出的 400、413 为英文
+    SuccessEnvelope:
+      type: object
+      required: [success]
+      properties:
+        success:
+          type: boolean
+          enum: [true]
+    User:
+      type: object
+      properties:
+        id: {type: integer, format: int64}
+        username: {type: string}
+        name: {type: string}
+        email: {type: string, nullable: true}
+        phone: {type: string, nullable: true}
+        userType: {type: string, enum: [student, teacher, researcher]}
+        teacherId: {type: integer, format: int64, nullable: true}
+        createdAt: {type: string, format: date-time}
+    UserDataEntry:
+      type: object
+      properties:
+        key: {type: string, description: data_key，最长 191 字符}
+        value: {description: 任意合法 JSON 值}
+    CourseResource:
+      type: object
+      properties:
+        id: {type: integer, format: int64}
+        resourceType: {type: string, enum: [document, video]}
+        chapterId: {type: string, enum: ['1', '2', '3', '4']}
+        title: {type: string}
+        fileName: {type: string}
+        mimeType: {type: string}
+        fileSize: {type: integer, format: int64}
+        sourceUrl: {type: string, nullable: true}
+        license: {type: string, nullable: true}
+        createdAt: {type: string, format: date-time}
+    Assignment:
+      type: object
+      properties:
+        id: {type: integer, format: int64}
+        chapterId: {type: string, enum: ['1', '2', '3', '4']}
+        title: {type: string}
+        instructions: {type: string}
+        fileName: {type: string, nullable: true}
+        fileSize: {type: integer, format: int64, nullable: true}
+        dueAt: {type: string, format: date-time, nullable: true}
+        maxScore: {type: number}
+        status: {type: string, enum: [draft, published, closed]}
+        createdAt: {type: string, format: date-time}
+        submissionCount: {type: integer, description: 仅 GET /api/teacher/assignments 返回}
+        gradedCount: {type: integer, description: 仅 GET /api/teacher/assignments 返回}
+        averageScore: {type: number, nullable: true, description: 仅 GET /api/teacher/assignments 返回}
+    Submission:
+      type: object
+      properties:
+        id: {type: integer, format: int64}
+        assignmentId: {type: integer, format: int64}
+        studentId: {type: integer, format: int64}
+        studentName: {type: string}
+        username: {type: string}
+        content: {type: string}
+        fileName: {type: string, nullable: true}
+        fileSize: {type: integer, format: int64, nullable: true}
+        score: {type: number, nullable: true}
+        feedback: {type: string, nullable: true}
+        submittedAt: {type: string, format: date-time}
+        gradedAt: {type: string, format: date-time, nullable: true}
+        status: {type: string, enum: [submitted, graded], description: score 为空时为 submitted}
+    TeacherStudent:
+      type: object
+      properties:
+        id: {type: integer, format: int64}
+        username: {type: string}
+        name: {type: string}
+        email: {type: string, nullable: true}
+        phone: {type: string, nullable: true}
+        createdAt: {type: string, format: date-time}
+        availableAssignments: {type: integer}
+        submittedAssignments: {type: integer}
+        averageScore: {type: number, nullable: true}
+    AssignmentCreateInput:
+      type: object
+      required: [chapterId, title, maxScore]
+      properties:
+        chapterId: {type: string, enum: ['1', '2', '3', '4']}
+        title: {type: string, minLength: 1, maxLength: 255}
+        instructions: {type: string, maxLength: 20000, description: 与 file 至少提供一个}
+        maxScore: {type: number, minimum: 1, maximum: 99999.99}
+        status: {type: string, enum: [draft, published, closed], default: draft}
+        dueAt: {type: string, description: 可被 Date 解析的时间字符串，非法值返回 400}
+    PublishedContent:
+      type: object
+      description: 唯一教师账号在 user_data 的 teacherContents 中 status=published 的条目
+      properties:
+        id: {oneOf: [{type: string}, {type: integer}]}
+        teacherId: {type: integer, format: int64}
+        teacherName: {type: string}
+        title: {type: string}
+        type: {type: string}
+        category: {type: string}
+        chapter: {type: string}
+        difficulty: {type: string}
+        estimatedTime: {type: number}
+        summary: {type: string}
+        content: {type: string}
+        publishedAt: {type: string, format: date-time}
+    KnowledgeItem:
+      type: object
+      properties:
+        id: {type: integer}
+        category: {type: string, enum: [基础原理, 化学位移, J偶合, 二维谱技术, 谱图解析]}
+        keywords: {type: array, items: {type: string}}
+        content: {type: string}
+    QuizSubtopic:
+      type: object
+      properties:
+        id: {type: string}
+        title: {type: string}
+        description: {type: string}
+        questionCount: {type: integer}
+        questions: {type: array, items: {type: string}}
+    QuizTopic:
+      type: object
+      properties:
+        id: {type: string, example: pulse-water-suppression}
+        title: {type: string}
+        description: {type: string}
+        category: {type: string}
+        difficulty: {type: string, description: 专题级难度为中文，取值为 中级 / 混合 / 高级}
+        totalQuestions: {type: integer}
+        subtopics: {type: array, items: {$ref: '#/components/schemas/QuizSubtopic'}}
+        statistics: {type: object, additionalProperties: true}
+        status: {type: string, example: active}
+    QuizTopicSummary:
+      type: object
+      properties:
+        id: {type: string}
+        title: {type: string}
+        description: {type: string}
+        totalQuestions: {type: integer}
+        difficulty: {type: string}
+        category: {type: string}
+        status: {type: string}
+    QuizQuestion:
+      type: object
+      description: 来自 quiz_questions.question_data（JSON 列）的题目对象
+      properties:
+        id: {type: string}
+        topicId: {type: string}
+        subtopicId: {type: string}
+        type: {type: string, enum: [single, judge, fill, essay]}
+        difficulty: {type: string, enum: [basic, intermediate, advanced]}
+        question: {type: string}
+        options: {type: array, items: {type: string}}
+        answer: {type: string}
+        analysis: {type: string}
+        tags: {type: array, items: {type: string}}
+        points: {type: number}
+        estimatedTime: {type: integer, description: 建议作答时间（秒）}
+    QuizPagination:
+      type: object
+      properties:
+        page: {type: integer}
+        limit: {type: integer}
+        total: {type: integer}
+        totalPages: {type: integer}
+  responses:
+    BadRequest:
+      description: 参数校验失败（业务文案为中文；JSON 解析失败等由 body-parser 抛出的 400 文案为英文）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    Unauthorized:
+      description: 未登录或 token 无效（请先登录 / 登录已失效，请重新登录）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    Forbidden:
+      description: 权限不足（角色不符，或非唯一教师账号）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    Conflict:
+      description: 冲突（重复用户名、重复提交、作业已截止等）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    PayloadTooLarge:
+      description: 上传文件超过大小限制（单个文档 25 MB / 单个视频 200 MB）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    RateLimited:
+      description: AI 接口限流（默认每用户 10 次 / 分钟，内存计数）
+      headers:
+        Retry-After:
+          description: 建议重试等待的秒数
+          schema: {type: integer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+          example: {error: AI请求频率过高，请稍后重试}
+    ServerError:
+      description: 服务端错误（默认被掩盖为 服务器内部错误，请检查服务端日志）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    ServiceUnavailable:
+      description: 依赖未就绪（数据库不可用、教师账号未初始化、AI 密钥未配置）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}

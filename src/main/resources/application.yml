@@ -1,0 +1,21 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ai-api-test-platform
+  main:
+    banner-mode: "off"
+
+platform:
+  # 被测服务（核磁共振平台测试实例）地址
+  base-url: http://localhost:3101
+  # OpenAPI 契约：classpath:... 或磁盘绝对/相对路径
+  open-api-path: classpath:api-specs/nmr-platform-openapi.yaml
+  # 用例文件（YAML）
+  cases-path: classpath:cases/p0-smoke.yaml
+  # true = 启动后跑一轮 P0 套件并退出（CLI 用法）；false = 常驻提供 REST 接口
+  run-on-startup: true
+  connect-timeout-seconds: 3
+  request-timeout-seconds: 10
+  max-response-chars: 200000
