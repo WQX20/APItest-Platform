@@ -1,0 +1,254 @@
+# P1 写路径用例（会写测试库 nmr_platform_test 与 server/uploads/_test 下的文件，跑完请清理）
+#   - 清理：被测项目 README 第 5 节的 SQL + 删除 server/uploads/_test
+#   - 教师相关用例需要 NMR_TEACHER_USERNAME / NMR_TEACHER_PASSWORD
+#   - 本轮自动注册的学生凭据作为内置变量暴露：{{studentUsername}} / {{studentPassword}}
+#   - 触发方式：--platform.case-suite=p1 或 POST /api/runs/p1
+suite: p1
+
+cases:
+  # ---- 1) 教师创建已发布作业（JSON，不需附件）----
+  - name: TCH-P1-01 教师创建已发布作业（JSON）
+    method: POST
+    path: /api/teacher/assignments
+    auth: teacher
+    body:
+      chapterId: "1"
+      title: p1 作业 {{unique}}
+      instructions: p1 自动测试作业，可忽略
+      maxScore: 100
+      status: published
+    expectStatus: 201
+    extract:
+      assignmentId: assignment.id
+    assertions:
+      - path: success
+        expected: true
+      - path: assignment.status
+        expected: published
+      - path: assignment.chapterId
+        expected: "1"
+      - path: assignment.maxScore
+        expected: 100
+
+  # ---- 2) 学生能看到该章节作业 ----
+  - name: ASG-P1-01 学生查看章节作业列表
+    method: GET
+    path: /api/assignments?chapterId=1
+    auth: student
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: assignments
+        exists: true
+
+  # ---- 3) 学生提交作业（JSON）----
+  - name: ASG-P1-02 学生提交作业成功
+    method: POST
+    path: /api/assignments/{{assignmentId}}/submissions
+    auth: student
+    body:
+      content: p1 自动提交的作业内容 {{unique}}
+    expectStatus: 201
+    extract:
+      submissionId: submission.id
+    assertions:
+      - path: success
+        expected: true
+      - path: submission.id
+        exists: true
+      - path: submission.submittedAt
+        exists: true
+
+  # ---- 3b) 同一学生重复提交同一作业 → 409 ----
+  - name: ASG-P1-03 重复提交同一作业返回 409
+    method: POST
+    path: /api/assignments/{{assignmentId}}/submissions
+    auth: student
+    body:
+      content: p1 重复提交
+    expectStatus: 409
+    assertions:
+      - path: error
+        expected: 该作业已提交，不能重复提交
+
+  # ---- 4) 教师查看提交列表 ----
+  - name: TCH-P1-02 教师查看某作业的提交列表
+    method: GET
+    path: /api/teacher/assignments/{{assignmentId}}/submissions
+    auth: teacher
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: submissions.length
+        expected: 1
+      - path: submissions[0].status
+        expected: submitted
+
+  # ---- 5) 教师批改 ----
+  - name: TCH-P1-03 教师批改提交（打分 + 评语）
+    method: PATCH
+    path: /api/teacher/assignments/{{assignmentId}}/submissions/{{submissionId}}
+    auth: teacher
+    body:
+      score: 88.5
+      feedback: p1 自动批改
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+
+  # ---- 6) 教师关闭作业 ----
+  - name: TCH-P1-04 教师把作业状态改为 closed
+    method: PATCH
+    path: /api/teacher/assignments/{{assignmentId}}
+    auth: teacher
+    body:
+      status: closed
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+
+  - name: TCH-P1-05 批改后提交状态变为 graded
+    method: GET
+    path: /api/teacher/assignments/{{assignmentId}}/submissions
+    auth: teacher
+    expectStatus: 200
+    assertions:
+      - path: submissions[0].status
+        expected: graded
+      - path: submissions[0].score
+        expected: 88.5
+
+  # ---- 7) 教师上传课程资源（multipart，最小合法 PDF：前 5 字节 %PDF-）----
+  - name: RES-P1-01 教师上传课程资源（multipart PDF）
+    method: POST
+    path: /api/teacher/course-resources
+    auth: teacher
+    form:
+      chapterId: "1"
+      title: p1 课程资源 {{unique}}
+      resourceType: document
+    multipart:
+      file:
+        filename: p1-resource.pdf
+        contentType: application/pdf
+        content: "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    expectStatus: 201
+    extract:
+      resourceId: resource.id
+    assertions:
+      - path: success
+        expected: true
+      - path: resource.resourceType
+        expected: document
+      - path: resource.chapterId
+        expected: "1"
+
+  # ---- 8) 学生下载资源（二进制：只断言状态码与响应头）----
+  - name: RES-P1-02 学生下载课程资源返回附件
+    method: GET
+    path: /api/course-resources/{{resourceId}}/download
+    auth: student
+    expectStatus: 200
+    expectHeaders:
+      Content-Disposition: attachment
+      Content-Type: application/pdf
+
+  # ---- 9) 教师删除资源（同时删除磁盘文件）----
+  - name: RES-P1-03 教师删除自己发布的课程资源
+    method: DELETE
+    path: /api/teacher/course-resources/{{resourceId}}
+    auth: teacher
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+
+  # ---- 10) user-data 写入 / 删除 ----
+  - name: DATA-P1-01 学生写入 user-data 键值
+    method: PUT
+    path: /api/user-data/p1-key-{{unique}}
+    auth: student
+    body:
+      value:
+        note: p1
+        n: 1
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+
+  - name: DATA-P1-02 学生删除 user-data 键值
+    method: DELETE
+    path: /api/user-data/p1-key-{{unique}}
+    auth: student
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+
+  # ---- 11) 个人资料 ----
+  - name: AUTH-P1-01 学生修改个人资料姓名
+    method: PUT
+    path: /api/auth/profile
+    auth: student
+    body:
+      name: p1 改名 {{unique}}
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: user.name
+        contains: p1 改名
+
+  - name: AUTH-P1-02 个人资料姓名过短返回 400
+    method: PUT
+    path: /api/auth/profile
+    auth: student
+    body:
+      name: x
+    expectStatus: 400
+    assertions:
+      - path: error
+        expected: 姓名长度必须为 2 到 100 个字符
+
+  # ---- 12) 改密码（放最后：改的是本轮临时学生）----
+  - name: AUTH-P1-03 改密码时当前密码错误返回 401
+    method: PUT
+    path: /api/auth/password
+    auth: student
+    body:
+      currentPassword: definitely-wrong-password
+      newPassword: P1NewPass!2026
+    expectStatus: 401
+    assertions:
+      - path: error
+        expected: 当前密码错误
+
+  - name: AUTH-P1-04 学生修改密码成功（用运行器注入的当前密码）
+    method: PUT
+    path: /api/auth/password
+    auth: student
+    body:
+      currentPassword: "{{studentPassword}}"
+      newPassword: "P1NewPass!{{unique}}"
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+
+  - name: AUTH-P1-05 用新密码重新登录成功
+    method: POST
+    path: /api/auth/login
+    body:
+      username: "{{studentUsername}}"
+      password: "P1NewPass!{{unique}}"
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: token
+        exists: true

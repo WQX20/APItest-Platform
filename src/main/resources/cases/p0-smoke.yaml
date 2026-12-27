@@ -203,3 +203,221 @@ cases:
     assertions:
       - path: error
         expected: 谱图类型无效
+
+  # ---------------- 补齐 P0 缺口：只读、无需鉴权 ----------------
+
+  - name: QUIZ-04 题库专题列表固定 6 个专题
+    method: GET
+    path: /api/quizzes/database/topics
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: topics.length
+        expected: 6
+      - path: topics[0].id
+        exists: true
+
+  - name: QUIZ-05 专题摘要列表返回 6 条
+    method: GET
+    path: /api/quizzes/topics
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: topics.length
+        expected: 6
+      - path: topics[0].id
+        exists: true
+
+  - name: QUIZ-06 按专题抽题 count=3 返回 3 条
+    method: GET
+    path: /api/quizzes/topic/pulse-water-suppression?count=3
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: topicId
+        expected: pulse-water-suppression
+      - path: questions.length
+        expected: 3
+
+  - name: QUIZ-07 按专题抽题未知专题返回 404 且 success=false
+    method: GET
+    path: /api/quizzes/topic/not-exist-topic
+    expectStatus: 404
+    assertions:
+      - path: success
+        expected: false
+      - path: error
+        expected: 专题不存在
+
+  - name: QUIZ-08 按专题 ID 随机抽题 total=31、返回 2 条
+    method: GET
+    path: /api/quizzes/random?topic=pulse-water-suppression&count=2
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: total
+        expected: 31
+      - path: questions.length
+        expected: 2
+
+  - name: QUIZ-09 按专题 ID 随机抽题未知专题返回 404 且 success=false
+    method: GET
+    path: /api/quizzes/random?topic=not-exist-topic
+    expectStatus: 404
+    assertions:
+      - path: success
+        expected: false
+      - path: error
+        expected: 专题不存在
+
+  # ---------------- 补齐 P0 缺口：测验会话链（extract + {{var}}） ----------------
+  # 会话保存在被测进程内存，重启失效；不要跨进程复用 sessionId。
+
+  - name: SESSION-01 创建测验会话（count=3）并抽出 sessionId
+    method: POST
+    path: /api/quizzes/session/create
+    body:
+      topic: pulse-water-suppression
+      count: 3
+      timeLimit: 10
+    expectStatus: 200
+    extract:
+      sessionId: sessionId
+    assertions:
+      - path: success
+        expected: true
+      - path: sessionId
+        exists: true
+      - path: total
+        expected: 3
+      - path: timeLimit
+        expected: 600
+
+  - name: SESSION-02 用上一步的 sessionId 读取会话题目
+    method: GET
+    path: /api/quizzes/session/{{sessionId}}
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: questions.length
+        expected: 3
+      - path: remainSeconds
+        exists: true
+
+  - name: SESSION-03 用上一步的 sessionId 提交会话
+    method: POST
+    path: /api/quizzes/session/{{sessionId}}/submit
+    body:
+      answers: {}
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: submittedAt
+        exists: true
+
+  - name: SESSION-04 不存在的会话返回 404 且 success=false
+    method: GET
+    path: /api/quizzes/session/00000000-0000-0000-0000-000000000000
+    expectStatus: 404
+    assertions:
+      - path: success
+        expected: false
+      - path: error
+        expected: 会话不存在
+
+
+  # ---------------- 补齐 P0 缺口：学生作业（student） ----------------
+
+  - name: ASG-01 学生查看章节作业列表
+    method: GET
+    path: /api/assignments?chapterId=1
+    auth: student
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: assignments
+        exists: true
+
+  - name: ASG-02 学生查看作业章节非法返回 400
+    method: GET
+    path: /api/assignments?chapterId=9
+    auth: student
+    expectStatus: 400
+    assertions:
+      - path: error
+        expected: 请选择有效章节
+
+  # ---------------- 补齐 P0 缺口：教师端只读（teacher，需要 NMR_TEACHER_USERNAME/PASSWORD） ----------------
+
+  - name: TCH-01 教师查看自己发布的课程资源
+    method: GET
+    path: /api/teacher/course-resources
+    auth: teacher
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: resources
+        exists: true
+
+  - name: TCH-02 教师查看课程资源章节非法返回 400
+    method: GET
+    path: /api/teacher/course-resources?chapterId=9
+    auth: teacher
+    expectStatus: 400
+    assertions:
+      - path: error
+        expected: 请选择有效章节
+
+  - name: TCH-03 教师查看全部作业并抽出首个作业 id
+    method: GET
+    path: /api/teacher/assignments
+    auth: teacher
+    expectStatus: 200
+    extract:
+      assignmentId: assignments[0].id
+    assertions:
+      - path: success
+        expected: true
+      - path: assignments
+        exists: true
+
+  # 仅当教师账号下已有作业时执行；否则上一步抽不到 assignmentId，本用例 SKIP
+  - name: TCH-04 教师查看首个作业的提交列表
+    method: GET
+    path: /api/teacher/assignments/{{assignmentId}}/submissions
+    auth: teacher
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: submissions
+        exists: true
+
+  - name: TCH-05 教师查看不存在作业的提交返回 404
+    method: GET
+    path: /api/teacher/assignments/999999/submissions
+    auth: teacher
+    expectStatus: 404
+    assertions:
+      - path: error
+        expected: 作业不存在
+
+  - name: TCH-06 教师查看已绑定学生列表（正例）
+    method: GET
+    path: /api/teacher/students
+    auth: teacher
+    expectStatus: 200
+    assertions:
+      - path: success
+        expected: true
+      - path: students
+        exists: true
+

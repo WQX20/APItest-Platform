@@ -12,10 +12,29 @@ platform:
   base-url: http://localhost:3101
   # OpenAPI 契约：classpath:... 或磁盘绝对/相对路径
   open-api-path: classpath:api-specs/nmr-platform-openapi.yaml
-  # 用例文件（YAML）
+  # 用例文件（YAML）：单文件兼容项，仅在 cases-paths 为空时生效
   cases-path: classpath:cases/p0-smoke.yaml
+  # 用例文件列表：每个 YAML 根上的 suite: 决定归属哪个套件（缺省 p0）
+  cases-paths:
+    - classpath:cases/p0-smoke.yaml
+    - classpath:cases/p1-write.yaml
+  # CLI 默认跑的套件：p0 / p1
+  case-suite: p0
   # true = 启动后跑一轮 P0 套件并退出（CLI 用法）；false = 常驻提供 REST 接口
   run-on-startup: true
+  # true = 以 MCP stdio 模式运行（stdin/stdout 传 JSON-RPC）；配合 --platform.run-on-startup=false
+  mcp-stdio: false
   connect-timeout-seconds: 3
   request-timeout-seconds: 10
   max-response-chars: 200000
+  # true = 跑套件前先探活 GET /health（200 + status=OK + database=connected），不通过则整轮标 ENV_UNAVAILABLE
+  health-check-on-run: true
+  # 教师账号凭据：只从环境变量注入，不写进仓库；为空时 auth=teacher 的用例 SKIP
+  teacher-username: ${NMR_TEACHER_USERNAME:}
+  teacher-password: ${NMR_TEACHER_PASSWORD:}
+  # 执行结果存储：jdbc-url 为空 -> 内存（最近 in-memory-max-runs 次）；填了 URL -> 落 MySQL（自动建表）
+  report-store:
+    jdbc-url: ${PLATFORM_DB_URL:}
+    username: ${PLATFORM_DB_USERNAME:}
+    password: ${PLATFORM_DB_PASSWORD:}
+    in-memory-max-runs: 50

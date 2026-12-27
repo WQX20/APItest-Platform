@@ -28,6 +28,6 @@ echo [INFO] running P0 suite ...
 java -jar target\ai-api-test-platform-0.1.0-SNAPSHOT.jar %*
 set "CODE=%ERRORLEVEL%"
 echo.
-if "%CODE%"=="0" (echo [OK] all passed) else (echo [FAIL] there are failures, exit=%CODE%)
+if "%CODE%"=="0" (echo [OK] all passed) else if "%CODE%"=="2" (echo [WARN] target environment unavailable, no case was executed, exit=2) else (echo [FAIL] there are failures, exit=%CODE%)
 pause
 exit /b %CODE%

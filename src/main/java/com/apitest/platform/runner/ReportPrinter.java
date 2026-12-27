@@ -7,7 +7,11 @@ public final class ReportPrinter {
     }
 
     public static void print(RunReport report) {
-        System.out.println("被测服务: " + report.baseUrl() + "  开始时间: " + report.startedAt());
+        System.out.println("被测服务: " + report.baseUrl() + "  开始时间: " + report.startedAt()
+                + "  环境: " + (report.environmentAvailable() ? "可用" : "不可用"));
+        if (!report.environmentAvailable() && report.environmentDetail() != null) {
+            System.out.println("环境不可用原因: " + report.environmentDetail());
+        }
         System.out.println("------------------------------------------------------------");
         for (CaseResult result : report.results()) {
             System.out.println(result.status() + " | " + result.name() + " | HTTP " + result.httpStatus()
