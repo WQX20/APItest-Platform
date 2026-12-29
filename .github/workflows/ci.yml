@@ -24,3 +24,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t ai-api-test-platform:ci .
+
+  compose:
+    name: docker compose smoke（无被测服务 → ENV_UNAVAILABLE、退出码 2）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker compose up --build
+        run: |
+          set +e
+          docker compose up --build --exit-code-from app --abort-on-container-exit
+          code=$?
+          set -e
+          echo "compose exit code: $code"
+          docker compose logs --no-color app | tee app.log
+          # 没有被测服务：探活先行，整轮标环境不可用，不制造假失败
+          test "$code" = "2"
+          grep -q "环境: 不可用" app.log
+          grep -q "runId: " app.log
