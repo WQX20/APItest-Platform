@@ -23,6 +23,10 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
 
@@ -39,6 +43,8 @@ public class McpStdioServer {
     private final SuiteRunner suiteRunner;
     private final RunService runService;
     private final BoundaryDraftDeriver draftDeriver;
+    /** 审计日志文件；null 表示不写（单测默认如此）。每次请求追加一行，写失败不影响协议。 */
+    private final Path auditLog;
     /** 时间输出成 ISO-8601 字符串（和 REST 一致），不写成 epoch 秒数。 */
     private final ObjectMapper json = JsonMapper.builder()
             .addModule(new JavaTimeModule())
@@ -46,9 +52,15 @@ public class McpStdioServer {
             .build();
 
     public McpStdioServer(SuiteRunner suiteRunner, RunService runService, BoundaryDraftDeriver draftDeriver) {
+        this(suiteRunner, runService, draftDeriver, null);
+    }
+
+    public McpStdioServer(SuiteRunner suiteRunner, RunService runService, BoundaryDraftDeriver draftDeriver,
+                          Path auditLog) {
         this.suiteRunner = suiteRunner;
         this.runService = runService;
         this.draftDeriver = draftDeriver;
+        this.auditLog = auditLog;
     }
 
     /** 阻塞读 stdin、写 stdout，直到 EOF。日志必须走 stderr，否则会污染协议流。 */
@@ -71,33 +83,71 @@ public class McpStdioServer {
 
     /** 处理一行 JSON-RPC 请求；通知（无 id）返回 null。 */
     public String handleLine(String line) {
+        long started = System.currentTimeMillis();
         JsonNode request;
         try {
             request = json.readTree(line);
         } catch (Exception e) {
+            audit("parse-error", "", started, true);
             return error(null, -32700, "Parse error: " + e.getMessage());
         }
         JsonNode idNode = request.get("id");
-        String id = idNode == null || idNode.isNull() ? null : idNode.asText();
+        // JSON-RPC 2.0 要求响应 id 与请求 id 完全一致（同类型），所以保留原始 JsonNode 直接回写，不能转成 String。
+        JsonNode id = idNode == null || idNode.isNull() ? null : idNode;
         String method = request.path("method").asText("");
         try {
             switch (method) {
                 case "initialize":
+                    audit(method, "", started, false);
                     return result(id, initializeResult());
                 case "notifications/initialized":
+                    audit(method, "", started, false);
                     return null;
                 case "ping":
+                    audit(method, "", started, false);
                     return result(id, json.createObjectNode());
                 case "tools/list":
+                    audit(method, "", started, false);
                     return result(id, toolsList());
-                case "tools/call":
-                    return result(id, callTool(request.path("params")));
+                case "tools/call": {
+                    JsonNode params = request.path("params");
+                    ObjectNode toolResult = callTool(params);
+                    audit(method, params.path("name").asText("") + " " + abbreviate(params.path("arguments")),
+                            started, toolResult.path("isError").asBoolean(false));
+                    return result(id, toolResult);
+                }
                 default:
+                    audit(method, "", started, true);
                     return error(id, -32601, "Method not found: " + method);
             }
         } catch (Exception e) {
+            audit(method, "", started, true);
             return error(id, -32603, e.getClass().getSimpleName() + ": " + e.getMessage());
         }
+    }
+
+    /** 追加一行审计记录（时间 | 方法 | 工具与参数 | 耗时 | isError）；写失败吞掉，不影响协议输出。 */
+    private void audit(String method, String detail, long started, boolean isError) {
+        if (auditLog == null) {
+            return;
+        }
+        String record = OffsetDateTime.now() + " | " + method + " | " + detail
+                + " | " + (System.currentTimeMillis() - started) + "ms | isError=" + isError;
+        try {
+            Path parent = auditLog.toAbsolutePath().getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            Files.writeString(auditLog, record + System.lineSeparator(), StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (Exception ignored) {
+            // 审计写入失败不影响协议
+        }
+    }
+
+    private static String abbreviate(JsonNode node) {
+        String text = node == null || node.isMissingNode() ? "" : node.toString();
+        return text.length() <= 300 ? text : text.substring(0, 300) + "...";
     }
 
     private ObjectNode initializeResult() {
@@ -248,11 +298,11 @@ public class McpStdioServer {
         return result;
     }
 
-    private String result(String id, ObjectNode result) {
+    private String result(JsonNode id, ObjectNode result) {
         ObjectNode response = json.createObjectNode();
         response.put("jsonrpc", "2.0");
         if (id != null) {
-            response.put("id", id);
+            response.set("id", id);
         } else {
             response.putNull("id");
         }
@@ -260,11 +310,11 @@ public class McpStdioServer {
         return response.toString();
     }
 
-    private String error(String id, int code, String message) {
+    private String error(JsonNode id, int code, String message) {
         ObjectNode response = json.createObjectNode();
         response.put("jsonrpc", "2.0");
         if (id != null) {
-            response.put("id", id);
+            response.set("id", id);
         } else {
             response.putNull("id");
         }

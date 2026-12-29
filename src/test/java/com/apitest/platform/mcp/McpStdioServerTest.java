@@ -15,7 +15,10 @@ import com.apitest.platform.runner.SuiteRunner;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -102,6 +105,23 @@ class McpStdioServerTest {
         JsonNode missingRun = callTool("get_run", "{\"runId\":\"nope\"}");
         assertTrue(missingRun.path("result").path("isError").asBoolean());
         assertTrue(missingRun.path("result").path("content").get(0).path("text").asText().contains("找不到执行记录"));
+    }
+
+    @Test
+    void toolCallsAreAppendedToAuditLog(@TempDir Path dir) throws Exception {
+        Path auditLog = dir.resolve("mcp-calls.log");
+        McpStdioServer audited = new McpStdioServer(new StubRunner(),
+                new RunService(new StubRunner(), new InMemoryReportStore(10)),
+                new BoundaryDraftDeriver(new PlatformProperties()), auditLog);
+
+        audited.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+                + "\"params\":{\"name\":\"list_operations\",\"arguments\":{\"tier\":\"P0\"}}}");
+
+        String text = Files.readString(auditLog);
+        assertTrue(text.contains("tools/call"));
+        assertTrue(text.contains("list_operations"));
+        assertTrue(text.contains("\"tier\":\"P0\""));
+        assertTrue(text.contains("isError=false"));
     }
 
     private JsonNode callTool(String name, String argumentsJson) throws Exception {

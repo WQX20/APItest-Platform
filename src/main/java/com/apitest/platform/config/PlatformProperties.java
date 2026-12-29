@@ -44,6 +44,9 @@ public class PlatformProperties {
     /** true = 以 MCP stdio 模式运行（stdin/stdout 传 JSON-RPC，日志走 stderr） */
     private boolean mcpStdio = false;
 
+    /** MCP 审计日志文件路径：每次请求追加一行；留空则不写审计日志 */
+    private String mcpAuditLogPath = "logs/mcp-calls.log";
+
     /** 执行结果存储：jdbcUrl 为空时用内存（最近 N 次），配置后落 MySQL */
     private ReportStore reportStore = new ReportStore();
 
@@ -215,5 +218,13 @@ public class PlatformProperties {
 
     public void setMcpStdio(boolean mcpStdio) {
         this.mcpStdio = mcpStdio;
+    }
+
+    public String getMcpAuditLogPath() {
+        return mcpAuditLogPath;
+    }
+
+    public void setMcpAuditLogPath(String mcpAuditLogPath) {
+        this.mcpAuditLogPath = mcpAuditLogPath;
     }
 }

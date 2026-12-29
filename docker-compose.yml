@@ -1,0 +1,47 @@
+# 平台 app + 结果库 mysql（被测服务不在本文件里：由 TARGET_BASE_URL 指定）
+#
+# 用法（在仓库根目录）：
+#   docker compose up --build
+#   被测服务不在宿主机 3101 时：TARGET_BASE_URL=http://host.docker.internal:3101 docker compose up --build
+#
+# app 以 CLI 模式跑一轮 P0 套件后退出（退出码 0 全通过 / 1 有用例失败 / 2 环境不可用），
+# 报告直接打在 `docker compose up` 的日志里；结果同时落 mysql（可用 docker compose run --rm app 之外的方式查库）。
+services:
+  mysql:
+    image: mysql:8.4
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpass}
+      MYSQL_DATABASE: api_test_platform
+      MYSQL_USER: platform
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-platformpass}
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+    volumes:
+      - mysql-data:/var/lib/mysql
+
+  app:
+    build: .
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      # 结果落库（首次启动自动建表 suite_runs / case_results）
+      PLATFORM_DB_URL: jdbc:mysql://mysql:3306/api_test_platform?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC&useSSL=false&allowPublicKeyRetrieval=true
+      PLATFORM_DB_USERNAME: platform
+      PLATFORM_DB_PASSWORD: ${MYSQL_PASSWORD:-platformpass}
+      # 教师凭据只从宿主环境变量注入，不写进文件；留空时 teacher 用例 SKIP（不判 FAIL）
+      NMR_TEACHER_USERNAME: ${NMR_TEACHER_USERNAME:-}
+      NMR_TEACHER_PASSWORD: ${NMR_TEACHER_PASSWORD:-}
+    extra_hosts:
+      # 让容器内能访问宿主机上的被测服务（Linux 需要显式映射，Docker Desktop 已内置）
+      - "host.docker.internal:host-gateway"
+    command:
+      - "--platform.base-url=${TARGET_BASE_URL:-http://host.docker.internal:3101}"
+
+volumes:
+  mysql-data:

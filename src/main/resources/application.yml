@@ -24,6 +24,8 @@ platform:
   run-on-startup: true
   # true = 以 MCP stdio 模式运行（stdin/stdout 传 JSON-RPC）；配合 --platform.run-on-startup=false
   mcp-stdio: false
+  # MCP 审计日志：每次请求追加一行（时间 | 方法 | 工具与参数 | 耗时 | isError）；写失败不影响协议
+  mcp-audit-log-path: logs/mcp-calls.log
   connect-timeout-seconds: 3
   request-timeout-seconds: 10
   max-response-chars: 200000

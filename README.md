@@ -1,11 +1,50 @@
 # AI 服务端接口测试与诊断平台
 
 > 仓库：<https://github.com/WQX20/APItest-Platform>（独立的 API 测试平台仓库；被测的核磁项目在 <https://github.com/WQX20/AI-course>）。
+>
+> 协作与计划：`AGENTS.md`（AI 协作约定）· `docs/PROJECT.md`（项目说明与边界）· `docs/PLAN.md`（7 天周期计划）· `docs/GLOSSARY.md`（术语）
 
 面向「自己有权限测试的后端服务」，读取 OpenAPI 契约 → 执行用例 → 输出确定性报告。
 当前能力：**读契约 → 跑 P0/P1 套件（链式变量、multipart 上传、teacher/student 登录）→ 结果落库并可查询 → 覆盖率与缺口 → 边界用例草稿 → MCP stdio 工具**。
 
 被测对象：`../DaChuang_2025_AI_Course-main`（AI 核磁共振波谱教学平台后端，测试实例 `http://localhost:3101`）。
+
+## 快速开始（5 分钟）
+
+前提：有一台可访问的被测服务（本仓库的被测对象是核磁教学平台的**测试实例** `http://localhost:3101`，起法见 `NMR_TARGET.md` 与核磁项目 README）。
+被测服务不可达时整套用例会整轮标 `ENV_UNAVAILABLE` 并以退出码 2 结束（探活先行，不制造假失败）。
+
+### 方式 A：Docker（一条命令）
+
+```powershell
+git clone https://github.com/WQX20/APItest-Platform.git
+cd APItest-Platform
+docker compose up --build
+```
+
+- `mysql`：结果库，首次启动自动建表 `suite_runs` / `case_results`；
+- `app`：多阶段构建（Maven 打 jar → JRE 17 运行，非 root），启动即跑一轮 P0 套件，报告打印在 `docker compose up` 日志里；
+  退出码 0 全通过 / 1 有用例失败 / 2 环境不可用；
+- 被测服务不在宿主机 3101：`TARGET_BASE_URL=http://host.docker.internal:3101 docker compose up --build`；
+- 教师凭据：先在宿主 shell 设 `NMR_TEACHER_USERNAME` / `NMR_TEACHER_PASSWORD`（compose 透传；不设则 teacher 用例 SKIP，不判 FAIL）。
+
+### 方式 B：本地 Maven
+
+```powershell
+mvn -q test                                                  # 26 个离线单测（不联网、不需要被测服务）
+mvn -q -DskipTests package
+java -jar target\ai-api-test-platform-0.1.0-SNAPSHOT.jar    # 默认跑 P0，报告打到控制台
+```
+
+### MCP（stdio）真实通道冒烟
+
+```powershell
+powershell -NoProfile -File scripts\mcp-smoke.ps1
+```
+
+以 MCP 客户端身份拉起 jar，依次发 `initialize` → `run_suite p0` → `list_runs` → `get_run`，
+最后打印服务端审计日志路径。预期结尾：`=== runId=<id> 退出码=0 ===`；
+`run_suite` 摘要应为 `total=38 passed=32 failed=0 skipped=6`（未配教师凭据时 6 条 teacher 用例 SKIP）。
 
 ## 组成
 
@@ -34,7 +73,7 @@
 | `run-p0.bat` | **最常用**：探活 3101 → 没 jar 先构建 → 跑一轮 P0 套件（只读/无破坏）→ 打印报告 → 按结果退出 0（全通过）/ 1（有用例失败）/ 2（环境不可用，未跑用例） |
 | `run-p1.bat` | 跑一轮 P1 写路径套件（会写测试库与 `uploads/_test`，跑完按提示清理） |
 | `build.bat` | `mvn package`（跳过测试） |
-| `test-unit.bat` | `mvn test`（25 个离线单测，不联网） |
+| `test-unit.bat` | `mvn test`（26 个离线单测，不联网） |
 | `run-server.bat` | 常驻 REST 模式（`--platform.run-on-startup=false --server.port=8099`） |
 | `mcp-stdio.bat` | MCP stdio 模式（给 MCP 客户端当子进程拉起，日志走 stderr） |
 
@@ -96,13 +135,6 @@ $env:NMR_TEACHER_PASSWORD = '测试实例的教师密码（至少 12 位，不�
 $env:PLATFORM_DB_URL      = 'jdbc:mysql://127.0.0.1:3306/api_test_platform?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC&useSSL=false&allowPublicKeyRetrieval=true'
 $env:PLATFORM_DB_USERNAME = 'nmr_app_test'
 $env:PLATFORM_DB_PASSWORD = '测试库密码（见核磁项目 server\.env.test.local）'
-```
-
-跑完整 P0（含 teacher 用例）前先设置教师凭据：
-
-```powershell
-$env:NMR_TEACHER_USERNAME = 'teacher'
-$env:NMR_TEACHER_PASSWORD = '<测试实例的教师密码，至少 12 位>'
 ```
 
 ## 用例 YAML 写法
@@ -228,7 +260,7 @@ drafts:
 ## MCP stdio 工具
 
 `mcp-stdio.bat`（或 `java -jar target/…jar --platform.run-on-startup=false --platform.mcp-stdio=true --spring.main.web-application-type=none`）
-以 stdio 方式提供 6 个确定性工具（日志走 stderr，stdout 只有 JSON-RPC）：
+以 stdio 方式提供 6 个确定性工具（日志走 stderr，stdout 只有 JSON-RPC）；每次请求追加一行审计记录到 `logs/mcp-calls.log`（时间 | 方法 | 工具与参数 | 耗时 | isError），启动时会把该文件绝对路径打到 stderr：
 
 | 工具 | 参数 | 作用 |
 | --- | --- | --- |

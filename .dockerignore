@@ -1,0 +1,9 @@
+target/
+.git/
+.github/
+.vscode/
+logs/
+docs/
+*.md
+*.bat
+*.log
