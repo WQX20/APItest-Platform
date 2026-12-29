@@ -36,7 +36,9 @@
 - 真实调用：`scripts/mcp-smoke.ps1` 拉起 jar 走真实 stdio → `run_suite p0` 返回 `runId=my8fhgk1la60`、`total=38 passed=32 failed=0 skipped=6`（缺教师凭据的 6 条 teacher 用例 SKIP，非 FAIL）→ `list_runs`、`get_run` 均取到 detail。
 - 审计日志：`logs/mcp-calls.log` 新增 3 行（run_suite 439ms / list_runs 5ms / get_run 2ms，isError=false）。
 - CI：GitHub Actions run `52479914242` 三个 job 全绿——`mvn test` 26 条、`docker build`、`docker compose smoke`（无被测服务时整轮 `ENV_UNAVAILABLE`、退出码 2，mysql 已 Healthy）。
-- 未验证：本机没装 WSL → Docker daemon 起不来，`docker compose up` 端到端由 CI 的 compose job 代替；Cline 用模型自动选 `run_suite` 的轨迹留到 Day 4。
+- 本机 Docker 已验证（2026-12-29 补）：装 WSL2 + Ubuntu（`wsl -l -v` → Ubuntu 版本 2）→ Docker Desktop 引擎 29.9.2 → 直连 Docker Hub 超时，`~/.docker/daemon.json` 加 3 个 `registry-mirrors`（备份 `daemon.json.bak`，见 `docs/postmortem-docker-hub-mirror.md`）→ `docker build` exit 0（156s）→ `docker compose up --build` exit 0（51s，mysql healthy，app `total=38 pass=32 fail=0 skip=6`，`suite_runs` 行 `my8kh6a4lcb1`，已清理本轮 `p0_*`）。
+- 未验证：Cline 用模型自动选 `run_suite` 的轨迹留到 Day 4；teacher 6 条 SKIP 需配 `NMR_TEACHER_USERNAME` / `NMR_TEACHER_PASSWORD`。
+- 过程教训：`docs/postmortem-day1-rush.md`（把 Day 1 做成赶任务交付 → 补 R13）。
 
 ## Day 2 — L1 内核：契约解析 + 一致性检查 + 无用例降级
 

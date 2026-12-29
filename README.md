@@ -11,10 +11,20 @@
 
 ## 快速开始（5 分钟）
 
-前提：有一台可访问的被测服务（本仓库的被测对象是核磁教学平台的**测试实例** `http://localhost:3101`，起法见 `NMR_TARGET.md` 与核磁项目 README）。
-被测服务不可达时整套用例会整轮标 `ENV_UNAVAILABLE` 并以退出码 2 结束（探活先行，不制造假失败）。
+**你用这个平台，要提供四样东西，拿回一份确定性报告**（被测服务可以就在你机器上，也可以在内网/服务器上——平台是客户端，不需要把被测服务搬过来）：
 
-### 方式 A：Docker（一条命令）
+| 你要给 | 怎么给 | 仓库自带的核磁示例 |
+|---|---|---|
+| 被测服务地址 | `--platform.base-url=http://<地址>:<端口>` | `http://localhost:3101`（本地测试实例，起法见 `NMR_TARGET.md`） |
+| OpenAPI 3.x 契约 | `--platform.open-api-path=...` | `classpath:api-specs/nmr-platform-openapi.yaml`（39 个 operation） |
+| 用例（YAML） | `--platform.cases-paths=a.yaml,b.yaml` | `classpath:cases/p0-smoke.yaml,classpath:cases/p1-write.yaml` |
+| 凭据（可选） | 环境变量 | `NMR_TEACHER_USERNAME` / `NMR_TEACHER_PASSWORD`（不设则 teacher 用例 SKIP，不判 FAIL） |
+
+被测服务连不上时，整轮会标 `ENV_UNAVAILABLE` 并以退出码 2 结束（探活先行，不制造假失败）。
+
+### 方式 A：Docker（一条命令，不用自己装 Java / Maven / MySQL）
+
+前提：本机有 Docker（Windows 装 Docker Desktop；国内网络先配 registry mirror，见 `docs/postmortem-docker-hub-mirror.md`）。
 
 ```powershell
 git clone https://github.com/WQX20/APItest-Platform.git
@@ -23,28 +33,30 @@ docker compose up --build
 ```
 
 - `mysql`：结果库，首次启动自动建表 `suite_runs` / `case_results`；
-- `app`：多阶段构建（Maven 打 jar → JRE 17 运行，非 root），启动即跑一轮 P0 套件，报告打印在 `docker compose up` 日志里；
+- `app`：多阶段构建镜像（Maven 打 jar → JRE 17，非 root），启动即跑一轮 P0 套件，报告打在 `docker compose up` 日志里；
   退出码 0 全通过 / 1 有用例失败 / 2 环境不可用；
-- 被测服务不在宿主机 3101：`TARGET_BASE_URL=http://host.docker.internal:3101 docker compose up --build`；
-- 教师凭据：先在宿主 shell 设 `NMR_TEACHER_USERNAME` / `NMR_TEACHER_PASSWORD`（compose 透传；不设则 teacher 用例 SKIP，不判 FAIL）。
+- 换被测服务：`TARGET_BASE_URL=http://host.docker.internal:3101 docker compose up --build`；
+- 换契约 / 用例：在 `docker-compose.yml` 的 `app.command` 里追加
+  `--platform.open-api-path=...`、`--platform.cases-paths=a.yaml,b.yaml`；
+- 教师凭据：先在宿主 shell 设 `NMR_TEACHER_USERNAME` / `NMR_TEACHER_PASSWORD`（compose 透传）。
 
-### 方式 B：本地 Maven
+### 方式 B：本地 Maven（自备 JDK 17 + Maven）
 
 ```powershell
 mvn -q test                                                  # 26 个离线单测（不联网、不需要被测服务）
 mvn -q -DskipTests package
-java -jar target\ai-api-test-platform-0.1.0-SNAPSHOT.jar    # 默认跑 P0，报告打到控制台
+java -jar target\ai-api-test-platform-0.1.0-SNAPSHOT.jar --platform.base-url=http://<你的服务地址>
 ```
 
-### MCP（stdio）真实通道冒烟
+### 方式 C：当 MCP 工具用（Cline / Claude Desktop 调用），先自测通道
 
 ```powershell
 powershell -NoProfile -File scripts\mcp-smoke.ps1
 ```
 
 以 MCP 客户端身份拉起 jar，依次发 `initialize` → `run_suite p0` → `list_runs` → `get_run`，
-最后打印服务端审计日志路径。预期结尾：`=== runId=<id> 退出码=0 ===`；
-`run_suite` 摘要应为 `total=38 passed=32 failed=0 skipped=6`（未配教师凭据时 6 条 teacher 用例 SKIP）。
+最后打印服务端审计日志 `logs/mcp-calls.log` 的路径。预期结尾 `=== runId=<id> 退出码=0 ===`；
+`run_suite` 摘要 `total=38 passed=32 failed=0 skipped=6`（未配教师凭据时）。客户端配置见「MCP stdio 工具」一节。
 
 ## 组成
 

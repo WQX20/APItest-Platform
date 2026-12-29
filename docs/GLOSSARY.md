@@ -2,7 +2,7 @@
 
 > 规则 R2：任何术语第一次出现都要有一句大白话。这里持续补。
 > 用法：面试前把这张表从上往下自问一遍，能用自己的话说出来才算过。
-> 最后更新：2026-12-28
+> 最后更新：2026-12-29
 
 ## 一、测试到底在做什么（先用餐厅类比）
 
@@ -62,10 +62,14 @@
 | @RestController | 在 Spring 里声明「这个类对外接 HTTP 请求」 | `web/PlatformController` |
 | 依赖注入 | 对象不由自己 `new`，由框架建好递进来，方便替换与测试 | 各 `*Configuration` |
 | 配置外置 / 环境变量 | 密码、数据库地址不写进代码，用环境变量注入，**不进 Git** | `PlatformProperties` |
-| 单元测试 / 集成测试 | 只测一个类（不联网）/ 把几个真实部件连起来测 | 25 个 `@Test` |
+| 单元测试 / 集成测试 | 只测一个类（不联网）/ 把几个真实部件连起来测 | 26 个 `@Test` |
 | Maven / JAR | Java 的构建工具 / 打包产物，`mvn package` 出可运行的 jar | `pom.xml`、`target/*.jar` |
-| Dockerfile（多阶段构建） | 用「构建阶段」编译、用「运行阶段」只留 jre，镜像能小一半 | **未做，阶段 1** |
-| docker compose | 一条命令把「应用 + 数据库」两三个容器一起拉起来 | **未做，阶段 1** |
-| CI（GitHub Actions） | 每次 push 自动跑测试、自动构建镜像 | **未做，阶段 1** |
+| 镜像 image | 「程序 + 它的运行环境」打成一个只读包；`docker build` 的产物 | `docker build -t ai-api-test-platform:local .` |
+| 容器 container | 镜像跑起来的一个实例 | `docker compose up` 起的 `app` / `mysql` |
+| Dockerfile（多阶段构建） | 一个文件分两段：构建段用 Maven 编译，运行段只留 JRE（镜像更小、非 root 运行） | `Dockerfile` |
+| docker compose | 一条命令把「应用 + 数据库」一起拉起；mysql 健康检查通过后 app 才启动 | `docker-compose.yml`（`healthcheck` + `depends_on: condition: service_healthy`） |
+| CI（GitHub Actions） | 每次 push 在云端 Linux 跑测试、构建镜像；**CI 跑过不等于你本机跑过** | `.github/workflows/ci.yml`（mvn test / docker build / compose smoke） |
+| WSL2 | Windows 自带的 Linux 子系统；Docker Desktop 的 Linux 引擎跑在它里面 | 装法：管理员终端 `wsl --install` |
+| registry mirror（镜像源） | 从 `docker.io` 拉镜像时先问的中转站；国内直连 Docker Hub 会超时 | `~/.docker/daemon.json` 的 `registry-mirrors` |
 | 落库 / JdbcTemplate | 把执行结果写进 MySQL，方便回头看历史 | `report/JdbcReportStore` |
 | 设计模式：Strategy | 同一个接口，换个实现就换策略（这里 `ReportStore` 有内存版 / MySQL 版） | `report/ReportStore` |
