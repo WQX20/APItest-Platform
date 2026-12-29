@@ -17,11 +17,11 @@
 
 ## Day 1 — 可复现 + `run_suite` 三条工具真实调用
 
-- [ ] 一个可达的被测目标：核磁测试实例（本地或服务器上的独立测试库，需可清理）或仓库内最小示例被测服务
-- [ ] `run_suite p0` 跑一轮，拿到 runId；`list_runs` / `get_run` 真实调用成功
-- [ ] 审计日志里能看到这三次调用
-- [ ] 可复现交付：`Dockerfile`（多阶段 build + jre）、`docker-compose.yml`（app + mysql）、GitHub Actions（`mvn test` + `docker build`）
-- [ ] README quick start：clone → 一条命令 → 看到报告
+- [x] 一个可达的被测目标：核磁测试实例（本地或服务器上的独立测试库，需可清理）或仓库内最小示例被测服务
+- [x] `run_suite p0` 跑一轮，拿到 runId；`list_runs` / `get_run` 真实调用成功
+- [x] 审计日志里能看到这三次调用
+- [x] 可复现交付：`Dockerfile`（多阶段 build + jre）、`docker-compose.yml`（app + mysql）、GitHub Actions（`mvn test` + `docker build`）
+- [x] README quick start：clone → 一条命令 → 看到报告
 
 **完成标准**：`run_suite` 返回 total=38（或明确 `ENV_UNAVAILABLE` 与原因）、`get_run` 能取到 detail；CI 绿；别人 clone 后 5 分钟内能复现。
 **不属于今天**：L1 契约解析。
@@ -29,6 +29,14 @@
 > 计划修订单（2026-12-29）：原写 `total=23`，口径写混了——23 是契约里 **P0 operation 数**（覆盖率分母），
 > 现在 `p0-smoke.yaml` 有 **38 条用例**，`run_suite` 的 `total` 是 result 条数。改为 `total=38`
 > （未配教师凭据时 passed=32 / skipped=6 / failed=0）。原因：先改计划再动代码（规则 4）；影响：只此一行；新优先级：不变。
+
+**完成记录（2026-12-29，commit `229e7d1` / `b9186c6`）**
+
+- 被测目标：本地核磁测试实例 `http://localhost:3101`（独立库 `nmr_platform_test`；起法见 `NMR_TARGET.md`）；跑完删掉本轮 `p0_*` 学生账号，清理 SQL 见 `scripts/cleanup-test-db.sql`。
+- 真实调用：`scripts/mcp-smoke.ps1` 拉起 jar 走真实 stdio → `run_suite p0` 返回 `runId=my8fhgk1la60`、`total=38 passed=32 failed=0 skipped=6`（缺教师凭据的 6 条 teacher 用例 SKIP，非 FAIL）→ `list_runs`、`get_run` 均取到 detail。
+- 审计日志：`logs/mcp-calls.log` 新增 3 行（run_suite 439ms / list_runs 5ms / get_run 2ms，isError=false）。
+- CI：GitHub Actions run `52479914242` 三个 job 全绿——`mvn test` 26 条、`docker build`、`docker compose smoke`（无被测服务时整轮 `ENV_UNAVAILABLE`、退出码 2，mysql 已 Healthy）。
+- 未验证：本机没装 WSL → Docker daemon 起不来，`docker compose up` 端到端由 CI 的 compose job 代替；Cline 用模型自动选 `run_suite` 的轨迹留到 Day 4。
 
 ## Day 2 — L1 内核：契约解析 + 一致性检查 + 无用例降级
 
